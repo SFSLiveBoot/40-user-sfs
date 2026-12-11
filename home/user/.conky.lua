@@ -89,33 +89,86 @@ local function read_sys_temps()
   return temps
 end
 
--- Fall back to parsing `sensors` command output (lm-sensors)
-local function read_sensors_cmd()
+-- Helper: slurp a file, returning nil if unreadable/missing
+local function read_file(path)
+  local f = io.open(path, "r")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+
+-- Pure sysfs reader for hwmon temperature sensors (no subprocesses).
+-- Equivalent to what `sensors` shows from /sys/class/hwmon/hwmon*/temp*_input:
+-- values are in millidegrees C, chip identity comes from the `name` file.
+local function read_hwmon_temps()
   local temps = {}
-  local handle = io.popen("sensors 2>/dev/null")
-  if not handle then return temps end
-  local out = handle:read("*all")
-  handle:close()
-  if out == "" then return temps end
-  for label, val in out:gmatch("([%w%p ]-):%s*([%+%-]?%d+%.?%d*)°[Cc]") do
-    local t = tonumber(val)
-    if t then
-      label = label:gsub("^%s+", ""):gsub("%s+$", "")
-      table.insert(temps, {zone = label, name = label, temp = t})
+  local misses = 0
+  for i = 0, 63 do
+    local base = string.format("/sys/class/hwmon/hwmon%d", i)
+    local name = read_file(base .. "/name")
+    if not name then
+      -- hwmon numbers are usually contiguous; tolerate a few gaps, then stop
+      misses = misses + 1
+      if misses >= 8 then break end
+    else
+      misses = 0
+      name = name:match("^%s*(.-)%s*$")
+      local chip_temps = {}
+      for j = 1, 32 do
+        -- temp inputs are contiguous per chip; stop at first gap
+        local val = read_file(string.format("%s/temp%d_input", base, j))
+        if not val then break end
+        local t = tonumber(val:match("%-?%d+"))
+        if t then
+          -- many drivers expose a dynamic label (tempN_label), e.g. Tctl/Tdie,
+          -- edge/junction/mem; use it when present, else fall back to chip name
+          local lbl = read_file(string.format("%s/temp%d_label", base, j))
+          if lbl then lbl = lbl:match("^%s*(.-)%s*$") end
+          if lbl == "" then lbl = nil end
+          chip_temps[#chip_temps + 1] = {
+            key = string.format("temp%d", j),
+            lbl = lbl,
+            temp = t / 1000,
+          }
+        end
+      end
+      for _, ct in ipairs(chip_temps) do
+        -- always attribute each line to its device: "chip/label" when the kernel
+        -- provides a label (Tctl, edge, Composite, ...), bare chip name otherwise
+        local label
+        if ct.lbl then
+          label = name .. "/" .. ct.lbl
+        elseif #chip_temps > 1 then
+          label = name .. "/" .. ct.key
+        else
+          label = name
+        end
+        table.insert(temps, {zone = label, name = label, temp = ct.temp})
+      end
+    end
+  end
+  -- disambiguate duplicate labels across chips (e.g. two identical NICs):
+  -- first occurrence keeps the plain name, later ones get "#2", "#3", ...
+  local seen = {}
+  for _, v in ipairs(temps) do
+    local n = seen[v.name]
+    if n then
+      seen[v.name] = n + 1
+      v.name = string.format("%s #%d", v.name, n + 1)
+    else
+      seen[v.name] = 1
     end
   end
   return temps
 end
 
-local is_cmd = false
-
--- Return a table of temperatures; prefer sysfs if available
+-- Return a table of temperatures; prefer hwmon (all sensors), fall back to
+-- ACPI thermal zones (/sys/class/thermal) only if hwmon yields nothing.
 local function get_temps()
-  is_cmd = false
-  local sys = read_sys_temps()
-  if #sys > 0 then return sys end
-  is_cmd = true
-  return read_sensors_cmd()
+  local hw = read_hwmon_temps()
+  if #hw > 0 then return hw end
+  return read_sys_temps()
 end
 
 -- Choose color tag based on temperature (Conky color tags: ${color name} ... ${color})
